@@ -98,6 +98,9 @@ ads-pilot-launch.local.json
 # Short-lived GitHub OIDC credentials for the bounded IntentBuff runner.
 gha-creds-*.json
 
+# Rust desktop workspace build output
+/target
+
 # Isolated Desktop campaign development data and credentials
 .local-agentic-ads/
 

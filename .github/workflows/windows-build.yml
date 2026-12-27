@@ -1,0 +1,40 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - '.github/workflows/windows-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build freebuff-desktop (release)
+        run: cargo build -p freebuff-desktop --release
+
+      - name: Check binary
+        shell: pwsh
+        run: Get-Item target/release/freebuff-desktop.exe | Select-Object Name, Length, LastWriteTime
+
+      - name: Upload freebuff-desktop.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freebuff-desktop-windows-x64
+          path: target/release/freebuff-desktop.exe
+          if-no-files-found: error
+          retention-days: 30

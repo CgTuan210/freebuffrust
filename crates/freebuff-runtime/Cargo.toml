@@ -1,0 +1,20 @@
+[package]
+name = "freebuff-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+freebuff-protocol = { path = "../freebuff-protocol" }
+freebuff-codemap = { path = "../freebuff-codemap" }
+freebuff-tools = { path = "../freebuff-tools" }
+freebuff-session = { path = "../freebuff-session" }
+freebuff-llm = { path = "../freebuff-llm" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+crossbeam-channel.workspace = true
+reqwest.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true

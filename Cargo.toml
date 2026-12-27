@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/freebuff-protocol",
+    "crates/freebuff-markdown",
+    "crates/freebuff-codemap",
+    "crates/freebuff-tools",
+    "crates/freebuff-session",
+    "crates/freebuff-llm",
+    "crates/freebuff-runtime",
+    "crates/freebuff-desktop",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "process", "sync", "time", "macros"] }
+pulldown-cmark = "0.12"
+crossbeam-channel = "0.5"
+ignore = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
+open = "5"
+arboard = "3"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+globset = "0.4"
+similar = "2"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+rand = "0.8"
+base64 = "0.22"
+flate2 = "1"
+futures-util = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
