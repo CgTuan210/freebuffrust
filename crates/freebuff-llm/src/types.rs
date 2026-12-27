@@ -98,7 +98,10 @@ pub struct LlmToolDef {
     pub parameters: Value,
 }
 
-#[derive(Debug, Clone)]
+pub type BodySigner =
+    std::sync::Arc<dyn Fn(&[u8]) -> Vec<(String, String)> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct LlmRequest {
     pub endpoint_url: String,
     pub api_key: String,
@@ -109,6 +112,21 @@ pub struct LlmRequest {
     pub max_tokens: Option<u32>,
     pub compress_gzip: bool,
     pub extra_headers: Vec<(String, String)>,
+    pub extra_body_fields: Vec<(String, Value)>,
+    pub body_signer: Option<BodySigner>,
+}
+
+impl std::fmt::Debug for LlmRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmRequest")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("model", &self.model)
+            .field("messages_len", &self.messages.len())
+            .field("tools_len", &self.tools.len())
+            .field("compress_gzip", &self.compress_gzip)
+            .field("has_body_signer", &self.body_signer.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

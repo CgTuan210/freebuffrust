@@ -158,14 +158,11 @@ impl DeviceSigner {
         let sig = self.signing_key.sign(payload.as_bytes());
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
 
-        let mut headers = vec![
+        let headers = vec![
             (DEVICE_KEY_HEADER.to_string(), key_id.to_string()),
             (DEVICE_TIMESTAMP_HEADER.to_string(), ts_ms.to_string()),
             (DEVICE_SIGNATURE_HEADER.to_string(), sig_b64),
         ];
-        if let Some(fid) = fetch_id.filter(|s| !s.is_empty()) {
-            headers.push((CATALOG_FETCH_HEADER.to_string(), fid.to_string()));
-        }
         headers
     }
 

@@ -23,16 +23,17 @@ use freebuff_session::{
     load_credentials, load_recent_projects, load_settings, project_data_dir, save_chat,
     save_connections, save_credentials, save_recent_project, save_settings,
     should_show_project_picker, validate_env_ref, ByokConnection, DeviceSigner,
-    FreebuffCloudClient, Settings, StoredByokSelection, StoredUser, DEFAULT_API_BASE_URL,
+    FreebuffCloudClient, FreebuffSessionInfo, Settings, StoredByokSelection, StoredUser,
+    DEFAULT_API_BASE_URL,
 };
 use freebuff_tools::ToolExecutor;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch, Mutex};
 use uuid::Uuid;
 
-use crate::agent_loop::{run_root_turn, AgentRunContext, AskUserWaiters, LlmTarget};
+use crate::agent_loop::{run_root_turn, AgentRunContext, AskUserWaiters, LlmTarget, TurnOutcome};
 use crate::agents::{builtin_agent_summaries, discover_skills, LoadedSkill};
 use crate::commands::{build_slash_commands, expand_prompt_command, parse_slash_command};
 use crate::compaction::{compact_messages, DEFAULT_COMPACT_THRESHOLD_TOKENS};
@@ -93,6 +94,7 @@ impl NativeRuntime {
             .map_err(|e| format!("Failed to start native Tokio runtime: {e}"))?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientCommand>();
+        let (internal_msg_tx, mut internal_msg_rx) = mpsc::unbounded_channel::<InternalMsg>();
         let (event_tx, event_rx): (Sender<ServerEvent>, Receiver<ServerEvent>) = unbounded();
         let shutdown_done = Arc::new(StdMutex::new(false));
         let shutdown_flag = Arc::clone(&shutdown_done);
@@ -100,15 +102,26 @@ impl NativeRuntime {
         let continue_chat = cfg.continue_chat;
         let continue_chat_id = cfg.continue_chat_id.clone();
 
-        let internal_tx = cmd_tx.clone();
         rt.spawn(async move {
-            let mut controller = RuntimeController::new(cfg, event_tx, on_event, internal_tx);
-            while let Some(cmd) = cmd_rx.recv().await {
-                if matches!(cmd, ClientCommand::Shutdown) {
-                    controller.shutdown().await;
-                    break;
+            let mut controller =
+                RuntimeController::new(cfg, event_tx, on_event, internal_msg_tx);
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(ClientCommand::Shutdown) | None => {
+                                controller.shutdown().await;
+                                break;
+                            }
+                            Some(cmd) => controller.handle(cmd).await,
+                        }
+                    }
+                    msg = internal_msg_rx.recv() => {
+                        if let Some(msg) = msg {
+                            controller.handle_internal(msg).await;
+                        }
+                    }
                 }
-                controller.handle(cmd).await;
             }
             if let Ok(mut done) = shutdown_flag.lock() {
                 *done = true;
@@ -159,6 +172,13 @@ impl Drop for NativeRuntime {
     }
 }
 
+enum InternalMsg {
+    LoginSucceeded(StoredUser),
+    LoginFailed(String),
+    SessionPolled(FreebuffSessionInfo),
+    TurnFinished(TurnOutcome),
+}
+
 #[derive(Debug, Clone)]
 struct QueueEntry {
     id: String,
@@ -173,7 +193,7 @@ struct RuntimeController {
     cwd: PathBuf,
     event_tx: Sender<ServerEvent>,
     on_event: Option<Arc<dyn Fn() + Send + Sync>>,
-    internal_tx: mpsc::UnboundedSender<ClientCommand>,
+    internal_msg_tx: mpsc::UnboundedSender<InternalMsg>,
     http: reqwest::Client,
     cloud: Option<FreebuffCloudClient>,
     signer: Option<Arc<StdMutex<DeviceSigner>>>,
@@ -188,6 +208,7 @@ struct RuntimeController {
     catalog_mode: bool,
     session_status: Option<String>,
     active_model: Option<String>,
+    instance_id: Option<String>,
     slot_active: bool,
     expires_at: Option<String>,
     queue_position: Option<u32>,
@@ -208,7 +229,7 @@ struct RuntimeController {
     active_cancel: Option<watch::Sender<bool>>,
     is_running: Arc<AtomicBool>,
     login_cancel: Option<watch::Sender<bool>>,
-    turn_done_rx: Option<mpsc::UnboundedReceiver<crate::agent_loop::TurnOutcome>>,
+    heartbeat_cancel: Option<watch::Sender<bool>>,
 }
 
 impl RuntimeController {
@@ -216,7 +237,7 @@ impl RuntimeController {
         cfg: NativeConfig,
         event_tx: Sender<ServerEvent>,
         on_event: Option<Arc<dyn Fn() + Send + Sync>>,
-        internal_tx: mpsc::UnboundedSender<ClientCommand>,
+        internal_msg_tx: mpsc::UnboundedSender<InternalMsg>,
     ) -> Self {
         let config_root = cfg.config_dir.clone().unwrap_or_else(config_dir);
         let byok_root = cfg.byok_dir.clone().unwrap_or_else(byok_dir);
@@ -244,7 +265,7 @@ impl RuntimeController {
             cwd: cwd.clone(),
             event_tx,
             on_event,
-            internal_tx,
+            internal_msg_tx,
             http,
             cloud,
             signer,
@@ -258,6 +279,7 @@ impl RuntimeController {
             catalog_mode: false,
             session_status: None,
             active_model: None,
+            instance_id: None,
             slot_active: false,
             expires_at: None,
             queue_position: None,
@@ -276,7 +298,7 @@ impl RuntimeController {
             active_cancel: None,
             is_running: Arc::new(AtomicBool::new(false)),
             login_cancel: None,
-            turn_done_rx: None,
+            heartbeat_cancel: None,
         }
     }
 
@@ -287,14 +309,112 @@ impl RuntimeController {
         }
     }
 
-    fn poll_turn_completion(&mut self) {
-        if let Some(ref mut rx) = self.turn_done_rx {
-            while let Ok(outcome) = rx.try_recv() {
+    fn apply_session_info(&mut self, info: FreebuffSessionInfo) {
+        if info.instance_id.is_some() && self.instance_id.is_none() {
+            self.instance_id = info.instance_id;
+        }
+        self.session_status = info.status;
+        self.active_model = info.active_model;
+        self.slot_active = info.slot_active;
+        self.expires_at = info.expires_at;
+        self.queue_position = info.queue_position;
+        self.refund = info.refund;
+        self.admission_message = info.message;
+    }
+
+    fn stop_heartbeat(&mut self) {
+        if let Some(cancel) = self.heartbeat_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+
+    fn spawn_heartbeat(&mut self) {
+        self.stop_heartbeat();
+        let (Some(cloud), Some(user), Some(instance_id)) =
+            (&self.cloud, &self.user, &self.instance_id)
+        else {
+            return;
+        };
+        let Some(tok) = user.auth_token.clone() else {
+            return;
+        };
+        let cloud = cloud.clone();
+        let user_id = user.id.clone();
+        let instance_id = instance_id.clone();
+        let tx = self.internal_msg_tx.clone();
+        let mut queued = self.session_status.as_deref() == Some("queued");
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.heartbeat_cancel = Some(cancel_tx);
+
+        tokio::spawn(async move {
+            loop {
+                let delay = if queued {
+                    Duration::from_secs(4)
+                } else {
+                    Duration::from_secs(45)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel_rx.changed() => return,
+                }
+                if let Ok(info) = cloud
+                    .get_session(&tok, user_id.as_deref(), Some(&instance_id))
+                    .await
+                {
+                    queued = info.status.as_deref() == Some("queued");
+                    let keep_polling = info.slot_active || queued;
+                    let _ = tx.send(InternalMsg::SessionPolled(info));
+                    if !keep_polling {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn handle_internal(&mut self, msg: InternalMsg) {
+        match msg {
+            InternalMsg::LoginSucceeded(user) => {
+                let _ = save_credentials(&self.config_root, &user);
+                self.user = Some(user);
+                self.login_cancel = None;
+                self.emit_auth();
+                self.refresh_session().await;
+                self.emit(ServerEvent::UiSignal {
+                    open_panel: None,
+                    toast: Some("Signed in to Freebuff Cloud".to_string()),
+                    clipboard_text: None,
+                });
+            }
+            InternalMsg::LoginFailed(err) => {
+                self.login_cancel = None;
+                self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
+                    authenticated: self.user.is_some(),
+                    user: self.user.as_ref().map(|u| u.to_user_info()),
+                    login_url: None,
+                    status: Some("error".to_string()),
+                    error: Some(err),
+                }));
+            }
+            InternalMsg::SessionPolled(info) => {
+                let became_active = !self.slot_active && info.slot_active;
+                self.apply_session_info(info);
+                if became_active {
+                    self.session_failure = None;
+                }
+                self.emit_session();
+            }
+            InternalMsg::TurnFinished(outcome) => {
                 self.llm_messages = outcome.llm_messages;
                 self.messages.push(outcome.ai_message);
                 self.todos = outcome.todos;
                 self.active_cancel = None;
                 self.is_running.store(false, Ordering::SeqCst);
+                if !self.queue_paused && !self.queue.is_empty() {
+                    let next = self.queue.remove(0);
+                    self.emit_queue();
+                    self.start_agent_turn(next.content, next.attachments).await;
+                }
             }
         }
     }
@@ -304,7 +424,6 @@ impl RuntimeController {
     }
 
     async fn handle(&mut self, cmd: ClientCommand) {
-        self.poll_turn_completion();
         match cmd {
             ClientCommand::Initialize {
                 cwd,
@@ -354,6 +473,9 @@ impl RuntimeController {
                         messages: self.messages.clone(),
                     });
                 }
+                if self.user.is_some() {
+                    self.refresh_session().await;
+                }
             }
             ClientCommand::SelectProject { path } => {
                 let resolved = PathBuf::from(&path);
@@ -398,14 +520,21 @@ impl RuntimeController {
                     error: None,
                 }));
             }
+            ClientCommand::LoginWithToken { token } => self.login_with_token(token).await,
             ClientCommand::Logout => {
+                self.stop_heartbeat();
                 if let Some(user) = self.user.take() {
                     if let (Some(cloud), Some(tok)) = (&self.cloud, &user.auth_token) {
                         let _ = cloud.logout(tok).await;
                     }
                 }
                 let _ = clear_credentials(&self.config_root);
+                self.instance_id = None;
                 self.slot_active = false;
+                self.active_model = None;
+                self.queue_position = None;
+                self.expires_at = None;
+                self.admission_message = None;
                 self.session_status = None;
                 self.emit_auth();
                 self.emit_session();
@@ -441,13 +570,18 @@ impl RuntimeController {
             }
             ClientCommand::ConfirmAdmission => self.confirm_admission().await,
             ClientCommand::EndSession => {
+                self.stop_heartbeat();
                 if let (Some(cloud), Some(user)) = (&self.cloud, &self.user) {
                     if let Some(tok) = &user.auth_token {
-                        let _ = cloud.end_session(tok, user.id.as_deref()).await;
+                        let _ = cloud
+                            .end_session(tok, user.id.as_deref(), self.instance_id.as_deref())
+                            .await;
                     }
                 }
+                self.instance_id = None;
                 self.slot_active = false;
                 self.active_model = None;
+                self.queue_position = None;
                 self.session_status = Some("ended".to_string());
                 self.emit_session();
             }
@@ -714,6 +848,9 @@ impl RuntimeController {
     }
 
     async fn start_login(&mut self) {
+        if let Some(cancel) = self.login_cancel.take() {
+            let _ = cancel.send(true);
+        }
         let Some(cloud) = self.cloud.clone() else {
             self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
                 authenticated: false,
@@ -725,9 +862,21 @@ impl RuntimeController {
             return;
         };
 
+        self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
+            authenticated: false,
+            user: None,
+            login_url: None,
+            status: Some("Requesting sign-in URL...".into()),
+            error: None,
+        }));
+
         let fp_id = Uuid::new_v4().to_string();
         match cloud.start_login_code(&fp_id).await {
             Ok(resp) => {
+                #[cfg(not(test))]
+                if self.cfg.llm_endpoint_override.is_none() {
+                    let _ = open::that(&resp.login_url);
+                }
                 self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
                     authenticated: false,
                     user: None,
@@ -737,36 +886,29 @@ impl RuntimeController {
                 }));
                 let (cancel_tx, mut cancel_rx) = watch::channel(false);
                 self.login_cancel = Some(cancel_tx);
-                let tx = self.event_tx.clone();
-                let on_ev = self.on_event.clone();
-                let cfg_root = self.config_root.clone();
+                let msg_tx = self.internal_msg_tx.clone();
                 let expires = resp.expires_at.unwrap_or_default();
+                let poll_fp_id = resp.fingerprint_id.unwrap_or(fp_id);
+                let fp_hash = resp.fingerprint_hash;
 
                 tokio::spawn(async move {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
                     while tokio::time::Instant::now() < deadline {
                         tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
                             _ = cancel_rx.changed() => return,
                         }
                         if let Ok(Some(user)) = cloud
-                            .poll_login_status(&resp.fingerprint_id, &resp.fingerprint_hash, &expires)
+                            .poll_login_status(&poll_fp_id, &fp_hash, &expires)
                             .await
                         {
-                            let _ = save_credentials(&cfg_root, &user);
-                            let _ = tx.send(ServerEvent::AuthUpdated(AuthStatePayload {
-                                authenticated: true,
-                                user: Some(user.to_user_info()),
-                                login_url: None,
-                                status: Some("authenticated".into()),
-                                error: None,
-                            }));
-                            if let Some(cb) = &on_ev {
-                                cb();
-                            }
+                            let _ = msg_tx.send(InternalMsg::LoginSucceeded(user));
                             return;
                         }
                     }
+                    let _ = msg_tx.send(InternalMsg::LoginFailed(
+                        "Sign-in code expired. Please try again.".to_string(),
+                    ));
                 });
             }
             Err(err) => {
@@ -776,6 +918,82 @@ impl RuntimeController {
                     login_url: None,
                     status: Some("error".into()),
                     error: Some(err),
+                }));
+            }
+        }
+    }
+
+    async fn login_with_token(&mut self, token: String) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
+                authenticated: false,
+                user: None,
+                login_url: None,
+                status: Some("error".into()),
+                error: Some("API token cannot be empty.".into()),
+            }));
+            return;
+        }
+        let Some(cloud) = self.cloud.clone() else {
+            self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
+                authenticated: false,
+                user: None,
+                login_url: None,
+                status: Some("error".into()),
+                error: Some("Cloud client unavailable".into()),
+            }));
+            return;
+        };
+        if let Some(cancel) = self.login_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        match cloud.fetch_me(trimmed).await {
+            Ok(me) => {
+                let id = me.get("id").and_then(|v| v.as_str()).map(String::from);
+                let email = me
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("account@freebuff.com")
+                    .to_string();
+                let name = me
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let user = StoredUser {
+                    id,
+                    name,
+                    email,
+                    auth_token: Some(trimmed.to_string()),
+                    token_store: Some("token".to_string()),
+                    fingerprint_id: None,
+                    fingerprint_hash: None,
+                    credits: None,
+                };
+                let _ = save_credentials(&self.config_root, &user);
+                self.user = Some(user);
+                self.emit_auth();
+                self.refresh_session().await;
+                self.emit(ServerEvent::UiSignal {
+                    open_panel: None,
+                    toast: Some("Signed in with API token".to_string()),
+                    clipboard_text: None,
+                });
+            }
+            Err(e) => {
+                let friendly = if e.contains("401") || e.contains("403") {
+                    "Invalid or expired Freebuff token.".to_string()
+                } else {
+                    e
+                };
+                self.emit(ServerEvent::AuthUpdated(AuthStatePayload {
+                    authenticated: self.user.is_some(),
+                    user: self.user.as_ref().map(|u| u.to_user_info()),
+                    login_url: None,
+                    status: Some("error".into()),
+                    error: Some(friendly),
                 }));
             }
         }
@@ -809,14 +1027,16 @@ impl RuntimeController {
                 self.session_failure = Some(e);
             }
         }
-        if let Ok(info) = cloud.get_session(tok, user.id.as_deref()).await {
-            self.session_status = info.status;
-            self.active_model = info.active_model;
-            self.slot_active = info.slot_active;
-            self.expires_at = info.expires_at;
-            self.queue_position = info.queue_position;
-            self.refund = info.refund;
-            self.admission_message = info.message;
+        if let Ok(info) = cloud
+            .get_session(tok, user.id.as_deref(), self.instance_id.as_deref())
+            .await
+        {
+            self.apply_session_info(info);
+        }
+        if self.instance_id.is_some()
+            && (self.slot_active || self.session_status.as_deref() == Some("queued"))
+        {
+            self.spawn_heartbeat();
         }
         self.emit_session();
     }
@@ -833,16 +1053,23 @@ impl RuntimeController {
         let model = self
             .selected_model_id()
             .unwrap_or_else(|| "deepseek/deepseek-v4-flash".to_string());
-        match cloud.start_session(tok, user.id.as_deref(), &model).await {
+        let instance_id = self
+            .instance_id
+            .get_or_insert_with(|| format!("cli:{}", Uuid::new_v4()))
+            .clone();
+        match cloud
+            .start_session(tok, user.id.as_deref(), &model, &instance_id)
+            .await
+        {
             Ok(info) => {
-                self.session_status = info.status;
-                self.active_model = info.active_model;
-                self.slot_active = info.slot_active;
-                self.expires_at = info.expires_at;
-                self.queue_position = info.queue_position;
-                self.refund = info.refund;
-                self.admission_message = info.message;
+                let keep_alive = info.slot_active || info.status.as_deref() == Some("queued");
+                self.apply_session_info(info);
                 self.session_failure = None;
+                if keep_alive {
+                    self.spawn_heartbeat();
+                } else {
+                    self.stop_heartbeat();
+                }
             }
             Err(e) => {
                 self.session_failure = Some(e);
@@ -870,6 +1097,8 @@ impl RuntimeController {
                 reasoning_effort: self.settings.byok_reasoning_effort.clone(),
                 compress_gzip: false,
                 extra_headers: Vec::new(),
+                extra_body_fields: Vec::new(),
+                body_signer: None,
             });
         }
 
@@ -883,27 +1112,60 @@ impl RuntimeController {
                 reasoning_effort: self.settings.byok_reasoning_effort.clone(),
                 compress_gzip: false,
                 extra_headers: Vec::new(),
+                extra_body_fields: Vec::new(),
+                body_signer: None,
             });
         }
 
-        // Freebuff Cloud signed completions (gzip body).
+        // Freebuff Cloud signed completions (gzip when >= 1 KB, Ed25519 signs plain JSON body).
         if let (Some(cloud), Some(user)) = (&self.cloud, &self.user) {
             if let Some(tok) = user.auth_token.as_deref() {
-                let model = self
+                let model_key = self
                     .active_model
                     .clone()
                     .or_else(|| self.selected_model_id())
                     .unwrap_or_else(|| "deepseek/deepseek-v4-flash".to_string());
+                let wire_model = cloud.resolve_model_handle(&model_key);
                 let path = "/api/v1/chat/completions";
-                let headers =
-                    cloud.sign_request_headers(tok, user.id.as_deref(), "POST", path, &[]);
+                let mut metadata = json!({
+                    "run_id": Uuid::new_v4().to_string(),
+                    "client_id": self.chat_id,
+                    "cost_mode": "free",
+                    "freebuff_multi_session": "1",
+                    "surface": "cli",
+                });
+                if let Some(inst) = &self.instance_id {
+                    if let Some(obj) = metadata.as_object_mut() {
+                        obj.insert("freebuff_instance_id".to_string(), Value::String(inst.clone()));
+                    }
+                }
+                let mut extra_headers = vec![
+                    ("x-freebuff-sse-gzip-recovery".to_string(), "1".to_string()),
+                    ("x-freebuff-client".to_string(), "cli".to_string()),
+                ];
+                if let Some(inst) = &self.instance_id {
+                    extra_headers.push(("x-freebuff-instance-id".to_string(), inst.clone()));
+                }
+                let cloud_clone = cloud.clone();
+                let tok_owned = tok.to_string();
+                let uid_owned = user.id.clone();
+                let body_signer: freebuff_llm::BodySigner = Arc::new(move |body_bytes: &[u8]| {
+                    cloud_clone.completion_request_headers(
+                        &tok_owned,
+                        uid_owned.as_deref(),
+                        path,
+                        body_bytes,
+                    )
+                });
                 return Ok(LlmTarget {
                     endpoint_url: format!("{}{}", cloud.base_url(), path),
                     api_key: tok.to_string(),
-                    model: model.clone(),
-                    reasoning_effort: self.selected_effort(Some(&model)),
+                    model: wire_model,
+                    reasoning_effort: self.selected_effort(Some(&model_key)),
                     compress_gzip: true,
-                    extra_headers: headers,
+                    extra_headers,
+                    extra_body_fields: vec![("codebuff_metadata".to_string(), metadata)],
+                    body_signer: Some(body_signer),
                 });
             }
         }
@@ -912,6 +1174,39 @@ impl RuntimeController {
     }
 
     async fn start_agent_turn(&mut self, prompt: String, attachments: Vec<PendingAttachment>) {
+        if self.cfg.llm_endpoint_override.is_none()
+            && self.selected_byok().is_none()
+            && self.user.is_some()
+            && !self.slot_active
+        {
+            self.confirm_admission().await;
+            if !self.slot_active {
+                let user_msg = make_user_message(prompt.clone(), attachments);
+                let msg = self
+                    .session_failure
+                    .clone()
+                    .or_else(|| self.admission_message.clone())
+                    .unwrap_or_else(|| match self.session_status.as_deref() {
+                        Some("queued") => format!(
+                            "Waiting in Freebuff Cloud queue{}. Your message can be sent once admitted.",
+                            self.queue_position
+                                .map(|p| format!(" (#{p})"))
+                                .unwrap_or_default()
+                        ),
+                        other => format!(
+                            "Freebuff Cloud session is not active (status: {}). Open Models & Session to retry.",
+                            other.unwrap_or("none")
+                        ),
+                    });
+                let err_msg = make_error_message(msg);
+                self.messages.push(user_msg.clone());
+                self.messages.push(err_msg.clone());
+                self.emit(ServerEvent::MessageAdded { message: user_msg });
+                self.emit(ServerEvent::MessageAdded { message: err_msg });
+                return;
+            }
+        }
+
         let llm = match self.resolve_llm_target() {
             Ok(t) => t,
             Err(msg) => {
@@ -953,13 +1248,12 @@ impl RuntimeController {
         let history = self.llm_messages.clone();
         let transcript = self.messages.clone();
         let todos = self.todos.clone();
-        let (done_tx, done_rx) = mpsc::unbounded_channel();
-        self.turn_done_rx = Some(done_rx);
+        let msg_tx = self.internal_msg_tx.clone();
 
         tokio::spawn(async move {
             let outcome =
                 run_root_turn(ctx, "base3", history, transcript, todos, prompt).await;
-            let _ = done_tx.send(outcome);
+            let _ = msg_tx.send(InternalMsg::TurnFinished(outcome));
         });
     }
 
@@ -1225,12 +1519,19 @@ impl RuntimeController {
                 });
             }
             "end-session" => {
+                self.stop_heartbeat();
                 if let (Some(cloud), Some(user)) = (&self.cloud, &self.user) {
                     if let Some(tok) = &user.auth_token {
-                        let _ = cloud.end_session(tok, user.id.as_deref()).await;
+                        let _ = cloud
+                            .end_session(tok, user.id.as_deref(), self.instance_id.as_deref())
+                            .await;
                     }
                 }
+                self.instance_id = None;
                 self.slot_active = false;
+                self.active_model = None;
+                self.queue_position = None;
+                self.session_status = Some("ended".to_string());
                 self.emit_session();
             }
             "dashboard" => {
@@ -1251,9 +1552,16 @@ impl RuntimeController {
                 });
             }
             "logout" => {
+                self.stop_heartbeat();
                 let _ = clear_credentials(&self.config_root);
                 self.user = None;
+                self.instance_id = None;
                 self.slot_active = false;
+                self.active_model = None;
+                self.queue_position = None;
+                self.expires_at = None;
+                self.admission_message = None;
+                self.session_status = None;
                 self.emit_auth();
                 self.emit_session();
             }
@@ -1483,6 +1791,23 @@ impl RuntimeController {
         } else {
             "offline (not signed in)"
         };
+        let api_host = self
+            .cloud
+            .as_ref()
+            .map(|c| c.base_url().to_string())
+            .unwrap_or_else(|| "unavailable".to_string());
+        let user_email = self
+            .user
+            .as_ref()
+            .map(|u| u.email.as_str())
+            .unwrap_or("none");
+        let sess_status = self.session_status.as_deref().unwrap_or("none");
+        let inst_id = self.instance_id.as_deref().unwrap_or("none");
+        let cat_label = if self.catalog_mode {
+            "live catalog"
+        } else {
+            "fallback"
+        };
         let git_root = find_git_root(&self.cwd).await.unwrap_or_else(|| "none".into());
         let text = format!(
             "Freebuff Pure Rust runtime process diagnostics:\n\
@@ -1491,6 +1816,11 @@ impl RuntimeController {
              - Tokio I/O workers: {}\n\
              - Low-CPU Mode: {}\n\
              - Inference Mode: {mode}\n\
+             - Cloud API Host: {api_host}\n\
+             - Signed-in User: {user_email}\n\
+             - Catalog Mode: {cat_label} ({} models)\n\
+             - Session Status: {sess_status} (slot_active={})\n\
+             - Instance ID: {inst_id}\n\
              - Codemap cache entries: {}\n\
              - MCP servers: {mcp_summary}\n\
              - Loaded skills: {}\n\
@@ -1499,6 +1829,8 @@ impl RuntimeController {
             std::process::id(),
             self.cfg.max_io_threads.clamp(1, 2),
             self.cfg.low_cpu,
+            self.models.len(),
+            self.slot_active,
             self.tool_executor.codemap_cache.len(),
             self.skills.len(),
             self.cwd.display(),
@@ -1533,6 +1865,7 @@ impl RuntimeController {
 
     async fn shutdown(&mut self) {
         self.stop_run();
+        self.stop_heartbeat();
         if let Some(cancel) = self.login_cancel.take() {
             let _ = cancel.send(true);
         }
@@ -1545,7 +1878,6 @@ impl RuntimeController {
                 &self.messages,
             );
         }
-        let _ = &self.internal_tx;
         let _ = &self.signer;
     }
 }

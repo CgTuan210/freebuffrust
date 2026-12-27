@@ -33,6 +33,8 @@ pub struct LlmTarget {
     pub reasoning_effort: Option<String>,
     pub compress_gzip: bool,
     pub extra_headers: Vec<(String, String)>,
+    pub extra_body_fields: Vec<(String, Value)>,
+    pub body_signer: Option<freebuff_llm::BodySigner>,
 }
 
 #[derive(Clone)]
@@ -256,6 +258,8 @@ fn run_agent_steps<'a>(
                 max_tokens: None,
                 compress_gzip: ctx.llm.compress_gzip,
                 extra_headers: ctx.llm.extra_headers.clone(),
+                extra_body_fields: ctx.llm.extra_body_fields.clone(),
+                body_signer: ctx.llm.body_signer.clone(),
             };
 
             let (tx, mut rx) = mpsc::unbounded_channel();

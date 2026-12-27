@@ -57,60 +57,150 @@ fn render_models_panel(
     tokens: &ThemeTokens,
     actions: &mut Vec<UiAction>,
 ) {
+    // Cloud Account Card
     Frame::new()
         .fill(tokens.surface_2)
-        .stroke(Stroke::new(1.0_f32, tokens.line))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
+        .stroke(Stroke::new(1.0_f32, tokens.line_2))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!(
-                    "Session: {}",
-                    state.session_status.as_deref().unwrap_or("none")
-                ))
-                .strong()
-                .color(if state.slot_active {
-                    tokens.mint
-                } else {
-                    tokens.ink_2
-                }),
-            );
-            if let Some(active) = &state.active_model {
-                ui.label(RichText::new(format!("Active: {active}")).size(12.0));
-            }
-            if let Some(pos) = state.queue_position {
-                ui.label(RichText::new(format!("Queue position: #{pos}")).size(12.0));
-            }
-            if let Some(exp) = &state.expires_at {
-                ui.label(RichText::new(format!("Expires: {exp}")).size(11.0).color(tokens.ink_3));
-            }
-            if let Some(msg) = &state.admission_message {
-                ui.label(RichText::new(msg).size(11.5).color(tokens.warn));
-            }
-            if let Some(err) = &state.session_failure {
-                ui.label(RichText::new(err).size(11.5).color(tokens.danger));
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.small_button("Refresh").clicked() {
-                    actions.push(UiAction::RefreshSession);
+            if state.authenticated {
+                let email = state
+                    .user
+                    .as_ref()
+                    .map(|u| u.email.as_str())
+                    .unwrap_or("Freebuff Cloud");
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    crate::ui_kit::paint_icon(
+                        ui.painter(),
+                        ir,
+                        crate::ui_kit::IconKind::User,
+                        tokens.mint,
+                        1.6,
+                    );
+                    ui.label(RichText::new(email).strong().size(12.5).color(tokens.ink));
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Session: {}",
+                        state.session_status.as_deref().unwrap_or("none")
+                    ))
+                    .size(12.0)
+                    .color(if state.slot_active {
+                        tokens.mint
+                    } else {
+                        tokens.ink_2
+                    }),
+                );
+                if let Some(active) = &state.active_model {
+                    ui.label(RichText::new(format!("Active: {active}")).size(11.5).color(tokens.ink_2));
                 }
-                if state.slot_active {
-                    if ui.small_button("End Session").clicked() {
-                        actions.push(UiAction::EndSession);
-                    }
-                } else if ui
-                    .small_button(RichText::new("Start Session").color(tokens.accent))
+                if let Some(pos) = state.queue_position {
+                    ui.label(RichText::new(format!("Queue position: #{pos}")).size(11.5).color(tokens.warn));
+                }
+                if let Some(exp) = &state.expires_at {
+                    ui.label(RichText::new(format!("Expires: {exp}")).size(11.0).color(tokens.ink_3));
+                }
+                if let Some(msg) = &state.admission_message {
+                    ui.label(RichText::new(msg).size(11.5).color(tokens.warn));
+                }
+                if let Some(err) = &state.session_failure {
+                    ui.label(RichText::new(err).size(11.5).color(tokens.danger));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if crate::ui_kit::secondary_pill_button(
+                        ui,
+                        "Refresh",
+                        Some(crate::ui_kit::IconKind::Refresh),
+                        tokens,
+                        92.0,
+                        30.0,
+                    )
                     .clicked()
+                    {
+                        actions.push(UiAction::RefreshSession);
+                    }
+                    if state.slot_active {
+                        if crate::ui_kit::secondary_pill_button(
+                            ui,
+                            "End Session",
+                            Some(crate::ui_kit::IconKind::X),
+                            tokens,
+                            110.0,
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::EndSession);
+                        }
+                    } else if crate::ui_kit::primary_pill_button(
+                        ui,
+                        "Start Session",
+                        Some(crate::ui_kit::IconKind::Cloud),
+                        tokens,
+                        118.0,
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ConfirmAdmission);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    crate::ui_kit::paint_icon(
+                        ui.painter(),
+                        ir,
+                        crate::ui_kit::IconKind::CloudOff,
+                        tokens.warn,
+                        1.6,
+                    );
+                    ui.label(
+                        RichText::new("Not signed in to Freebuff Cloud")
+                            .strong()
+                            .size(12.5)
+                            .color(tokens.ink),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Sign in to fetch the live model catalog and admit free cloud sessions.")
+                        .size(11.5)
+                        .color(tokens.ink_2),
+                );
+                ui.add_space(8.0);
+                if crate::ui_kit::primary_pill_button(
+                    ui,
+                    "Sign in to Cloud",
+                    Some(crate::ui_kit::IconKind::Cloud),
+                    tokens,
+                    ui.available_width(),
+                    32.0,
+                )
+                .clicked()
                 {
-                    actions.push(UiAction::ConfirmAdmission);
+                    actions.push(UiAction::OpenLoginScreen);
                 }
-            });
+            }
         });
 
-    ui.add_space(10.0);
-    ui.label(RichText::new("Available Models").strong().color(tokens.ink_2));
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new(if state.catalog_mode {
+            "AVAILABLE MODELS (LIVE CATALOG)"
+        } else {
+            "AVAILABLE MODELS (FALLBACK)"
+        })
+        .size(10.5)
+        .strong()
+        .color(tokens.ink_3),
+    );
+    ui.add_space(4.0);
     if state.models.is_empty() {
         ui.label(
             RichText::new("No catalog rows loaded yet. Sign in or click Refresh.")
@@ -128,43 +218,86 @@ fn render_models_panel(
             } else {
                 tokens.surface_2
             })
-            .stroke(Stroke::new(1.0_f32,
+            .stroke(Stroke::new(
+                1.0_f32,
                 if selected { tokens.accent } else { tokens.line },
             ))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(8))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if ui
-                        .selectable_label(selected, RichText::new(&model.label).strong())
+                        .add(
+                            egui::Button::new(
+                                RichText::new(&model.label)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(if selected { tokens.accent } else { tokens.ink }),
+                            )
+                            .frame(false),
+                        )
                         .clicked()
                     {
                         actions.push(UiAction::SelectModel(model.id.clone()));
                     }
-                    if model.free {
-                        ui.label(RichText::new("FREE").size(10.0).color(tokens.mint));
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let badge_label = model.price_label.as_deref().unwrap_or(if model.free {
+                            "FREE"
+                        } else {
+                            "PRO"
+                        });
+                        let badge_color = if model.free { tokens.mint } else { tokens.warn };
+                        Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(
+                                badge_color.r(),
+                                badge_color.g(),
+                                badge_color.b(),
+                                28,
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(badge_label)
+                                        .size(9.5)
+                                        .strong()
+                                        .color(badge_color),
+                                );
+                            });
+                    });
                 });
                 if let Some(desc) = &model.description {
-                    ui.label(RichText::new(desc).size(11.0).color(tokens.ink_2));
+                    ui.label(RichText::new(desc).size(11.5).color(tokens.ink_2));
                 }
                 if selected && !model.reasoning_efforts.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Effort:").size(11.0).color(tokens.ink_3));
-                        for eff in &model.reasoning_efforts {
-                            let active_eff = state.reasoning_effort.as_deref() == Some(eff.as_str());
-                            if ui.selectable_label(active_eff, eff).clicked() {
-                                actions.push(UiAction::SetReasoningEffort {
-                                    model: model.id.clone(),
-                                    effort: Some(eff.clone()),
-                                });
-                            }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Reasoning Effort").size(10.5).color(tokens.ink_3));
+                    ui.add_space(2.0);
+                    let refs: Vec<&str> = model.reasoning_efforts.iter().map(|s| s.as_str()).collect();
+                    let active_idx = state
+                        .reasoning_effort
+                        .as_deref()
+                        .and_then(|cur| refs.iter().position(|e| *e == cur))
+                        .unwrap_or(0);
+                    if let Some(next_idx) = crate::ui_kit::segmented_control(
+                        ui,
+                        &format!("effort_{}", model.id),
+                        &refs,
+                        active_idx,
+                        tokens,
+                        state.low_cpu.enabled,
+                    ) {
+                        if let Some(chosen) = refs.get(next_idx) {
+                            actions.push(UiAction::SetReasoningEffort {
+                                model: model.id.clone(),
+                                effort: Some((*chosen).to_string()),
+                            });
                         }
-                    });
+                    }
                 }
             });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 }
 

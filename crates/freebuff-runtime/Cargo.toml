@@ -18,3 +18,4 @@ reqwest.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
+open.workspace = true

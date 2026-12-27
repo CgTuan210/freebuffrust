@@ -22,6 +22,9 @@ mod tests {
             },
             ClientCommand::StartLogin,
             ClientCommand::CancelLogin,
+            ClientCommand::LoginWithToken {
+                token: "fb-test-token".to_string(),
+            },
             ClientCommand::Logout,
             ClientCommand::RefreshSession,
             ClientCommand::SelectModel {

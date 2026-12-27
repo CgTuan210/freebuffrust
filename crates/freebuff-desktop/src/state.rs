@@ -111,6 +111,13 @@ pub struct AppState {
     pub login_status: Option<String>,
     pub login_error: Option<String>,
     pub show_login_screen: bool,
+    pub login_dismissed: bool,
+    pub login_tab: usize,
+    pub login_token_input: String,
+    pub byok_quick_provider: String,
+    pub byok_quick_model: String,
+    pub byok_quick_env_var: String,
+    pub byok_quick_base_url: String,
 
     // Session & Model catalog
     pub session_status: Option<String>,
@@ -212,6 +219,13 @@ impl Default for AppState {
             login_status: None,
             login_error: None,
             show_login_screen: false,
+            login_dismissed: false,
+            login_tab: 0,
+            login_token_input: String::new(),
+            byok_quick_provider: "openrouter".to_string(),
+            byok_quick_model: "deepseek/deepseek-chat".to_string(),
+            byok_quick_env_var: "OPENROUTER_API_KEY".to_string(),
+            byok_quick_base_url: String::new(),
             session_status: None,
             active_model: None,
             selected_model: None,
@@ -467,7 +481,10 @@ impl AppState {
                 if let Some(preset) = payload.theme_preset {
                     self.theme_preset = ThemePreset::from_id(&preset);
                 }
-                self.show_login_screen = false;
+                self.show_login_screen = !self.show_project_picker
+                    && !self.authenticated
+                    && self.byok_selected.is_none()
+                    && !self.login_dismissed;
                 let p = PathBuf::from(&payload.cwd);
                 self.refresh_dir_browser(&p);
             }
@@ -479,6 +496,8 @@ impl AppState {
                 self.login_error = auth.error;
                 if self.authenticated {
                     self.show_login_screen = false;
+                    self.login_dismissed = false;
+                    self.login_token_input.clear();
                 }
             }
             ServerEvent::SessionUpdated(s) => {

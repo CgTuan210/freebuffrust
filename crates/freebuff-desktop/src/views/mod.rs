@@ -18,6 +18,8 @@ pub enum UiAction {
     CancelLogin,
     Logout,
     OpenLoginScreen,
+    CloseLoginScreen,
+    LoginWithToken(String),
     OpenByokSetup,
     RefreshSession,
     SelectModel(String),

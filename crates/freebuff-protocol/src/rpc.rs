@@ -51,6 +51,9 @@ pub enum ClientCommand {
     },
     StartLogin,
     CancelLogin,
+    LoginWithToken {
+        token: String,
+    },
     Logout,
     RefreshSession,
     SelectModel {

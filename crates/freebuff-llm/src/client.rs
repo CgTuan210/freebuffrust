@@ -63,8 +63,15 @@ pub fn build_request_body(req: &LlmRequest) -> Value {
     if let Some(max_tok) = req.max_tokens {
         body["max_tokens"] = json!(max_tok);
     }
+    if let Some(obj) = body.as_object_mut() {
+        for (k, v) in &req.extra_body_fields {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
     body
 }
+
+const MIN_GZIP_REQUEST_BODY_BYTES: usize = 1024;
 
 pub fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -76,7 +83,7 @@ pub fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("gzip finish failed: {e}"))
 }
 
-/// Stream an OpenAI-compatible chat completion into `tx`, honoring cancellation and retries.
+/// Stream an OpenAI-compatible chat completion into `tx`, honoring cancellation, body signing, gzip fallback, and retries.
 pub async fn stream_chat_completion(
     client: &Client,
     req: LlmRequest,
@@ -86,41 +93,65 @@ pub async fn stream_chat_completion(
     let json_bytes = match serde_json::to_vec(&build_request_body(&req)) {
         Ok(b) => b,
         Err(e) => {
-            let _ = tx.send(LlmStreamEvent::Error(format!("Failed to serialize LLM request: {e}")));
+            let _ = tx.send(LlmStreamEvent::Error(format!(
+                "Failed to serialize LLM request: {e}"
+            )));
             return;
         }
     };
 
-    let (body_bytes, use_gzip) = if req.compress_gzip {
+    // Sign the plain serialized JSON bytes before optional gzip (matching model-provider.ts).
+    let mut signed_headers = req.extra_headers.clone();
+    if let Some(signer) = &req.body_signer {
+        signed_headers.extend(signer(&json_bytes));
+    }
+
+    let (gz_bytes, mut use_gzip) = if req.compress_gzip && json_bytes.len() >= MIN_GZIP_REQUEST_BODY_BYTES {
         match gzip_bytes(&json_bytes) {
-            Ok(gz) => (gz, true),
-            Err(_) => (json_bytes, false),
+            Ok(gz) => (Some(gz), true),
+            Err(_) => (None, false),
         }
     } else {
-        (json_bytes, false)
+        (None, false)
     };
 
     let mut attempt = 0u32;
+    let mut retried_plain = false;
     let resp = loop {
         if *cancel_rx.borrow() {
             let _ = tx.send(LlmStreamEvent::Done);
             return;
         }
+        let body_to_send = if use_gzip {
+            gz_bytes.clone().unwrap_or_else(|| json_bytes.clone())
+        } else {
+            json_bytes.clone()
+        };
         let mut builder = client
             .post(&req.endpoint_url)
             .bearer_auth(&req.api_key)
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
-            .body(body_bytes.clone());
+            .body(body_to_send);
         if use_gzip {
             builder = builder.header("content-encoding", "gzip");
         }
-        for (k, v) in &req.extra_headers {
+        for (k, v) in &signed_headers {
             builder = builder.header(k, v);
         }
 
         match builder.send().await {
             Ok(r) if r.status().is_success() => break r,
+            Ok(r) if r.status() == StatusCode::BAD_REQUEST && use_gzip && !retried_plain => {
+                let text = r.text().await.unwrap_or_default();
+                if text.contains("Invalid JSON in request body") {
+                    use_gzip = false;
+                    retried_plain = true;
+                    continue;
+                }
+                let _ = tx.send(LlmStreamEvent::Error(format!("LLM HTTP 400 Bad Request: {text}")));
+                return;
+            }
             Ok(r) if is_retryable_status(r.status()) && attempt < MAX_RETRIES => {
                 let wait = parse_retry_after(&r)
                     .unwrap_or_else(|| Duration::from_millis(250 * 2u64.pow(attempt)));

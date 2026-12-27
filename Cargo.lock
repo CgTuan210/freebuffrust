@@ -1034,6 +1034,7 @@ dependencies = [
  "freebuff-protocol",
  "freebuff-session",
  "freebuff-tools",
+ "open",
  "reqwest",
  "serde",
  "serde_json",

@@ -150,11 +150,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_client_handles_device_registration_catalog_and_stale_retry() {
+    async fn cloud_client_handles_login_catalog_rows_admission_and_stale_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stale_once = Arc::new(Mutex::new(false));
+        let saw_wallet_header = Arc::new(Mutex::new(false));
+        let saw_new_handle = Arc::new(Mutex::new(false));
+        let catalog_fetch_counts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let admission_fetch_counts = Arc::new(Mutex::new(Vec::<usize>::new()));
         let stale_flag = Arc::clone(&stale_once);
+        let wallet_flag = Arc::clone(&saw_wallet_header);
+        let handle_flag = Arc::clone(&saw_new_handle);
+        let cat_counts_flag = Arc::clone(&catalog_fetch_counts);
+        let adm_counts_flag = Arc::clone(&admission_fetch_counts);
 
         tokio::spawn(async move {
             loop {
@@ -162,28 +170,64 @@ mod tests {
                     break;
                 };
                 let stale_flag = Arc::clone(&stale_flag);
+                let wallet_flag = Arc::clone(&wallet_flag);
+                let handle_flag = Arc::clone(&handle_flag);
+                let cat_counts_flag = Arc::clone(&cat_counts_flag);
+                let adm_counts_flag = Arc::clone(&adm_counts_flag);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
+                    let mut buf = vec![0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     if n == 0 {
                         return;
                     }
                     let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_lower = req.to_ascii_lowercase();
+                    let fetch_hdr_count = req_lower
+                        .lines()
+                        .filter(|l| l.starts_with("x-freebuff-catalog-fetch:"))
+                        .count();
                     let first_line = req.lines().next().unwrap_or("");
-                    let (status, body) = if first_line.starts_with("POST /api/v1/freebuff/device-keys") {
-                        ("200 OK", r#"{"keyId":"dk-1"}"#)
-                    } else if first_line.starts_with("GET /api/v1/freebuff/models") {
+                    let (status, body) = if first_line.starts_with("POST /api/auth/cli/code") {
+                        // Real server omits fingerprintId and may return numeric expiresAt.
                         (
                             "200 OK",
-                            r#"{"fetchId":"fetch-1","models":[{"key":"flash","handle":"fbm1.new","displayName":"Flash","tagline":"Fast","free":true,"available":true}]}"#,
+                            r#"{"loginUrl":"https://freebuff.com/login?code=abc","fingerprintHash":"hash-1","expiresAt":1799999999000}"#,
                         )
-                    } else if first_line.starts_with("POST /api/v1/freebuff/session") {
+                    } else if first_line.starts_with("GET /api/auth/cli/status") {
+                        (
+                            "200 OK",
+                            r#"{"user":{"id":"u1","name":"Dev","email":"dev@example.com","authToken":"tok-abc"}}"#,
+                        )
+                    } else if first_line.starts_with("POST /api/v1/freebuff/device-keys") {
+                        ("200 OK", r#"{"keyId":"dk-1"}"#)
+                    } else if first_line.starts_with("GET /api/v1/freebuff/models") {
+                        cat_counts_flag.lock().unwrap().push(fetch_hdr_count);
+                        let is_stale = *stale_flag.lock().unwrap();
+                        if !is_stale {
+                            (
+                                "200 OK",
+                                r#"{"protocol":1,"fetchId":"fetch-1","issuedAt":1000,"rows":[{"key":"flash","handle":"fbm1.old","displayName":"Flash","tagline":"Fast","premium":false,"access":"open","badges":[{"label":"FREE"}]},{"key":"future","handle":"fbm1.future","displayName":"Future","tagline":"Later","opensAt":9999,"access":"open"}]}"#,
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"protocol":1,"fetchId":"fetch-2","issuedAt":1000,"rows":[{"key":"flash","handle":"fbm1.new","displayName":"Flash","tagline":"Fast","premium":false,"access":"open","badges":[{"label":"FREE"}]}]}"#,
+                            )
+                        }
+                    } else if first_line.starts_with("POST /api/v1/freebuff/session/admission") {
+                        adm_counts_flag.lock().unwrap().push(fetch_hdr_count);
+                        if req_lower.contains("x-freebuff-wallet-spend-limit: session") {
+                            *wallet_flag.lock().unwrap() = true;
+                        }
                         let mut g = stale_flag.lock().unwrap();
                         if !*g {
                             *g = true;
                             ("409 Conflict", r#"{"error":"freebuff_catalog_stale"}"#)
                         } else {
-                            ("200 OK", r#"{"status":"active","model":"fbm1.new","instanceId":"inst-1"}"#)
+                            if req_lower.contains("x-freebuff-model: fbm1.new") {
+                                *handle_flag.lock().unwrap() = true;
+                            }
+                            ("200 OK", r#"{"status":"active","model":"flash","instanceId":"cli:inst-1"}"#)
                         }
                     } else {
                         ("404 Not Found", r#"{"error":"not found"}"#)
@@ -200,17 +244,64 @@ mod tests {
         let root = tmp_dir("cloud");
         let signer = Arc::new(Mutex::new(DeviceSigner::load_or_create(&root).unwrap()));
         let client = FreebuffCloudClient::new(format!("http://{addr}"), Some(signer)).unwrap();
+
+        let code = client.start_login_code("fp-1").await.unwrap();
+        assert_eq!(code.fingerprint_id.as_deref(), Some("fp-1"));
+        assert_eq!(code.expires_at.as_deref(), Some("1799999999000"));
+        let polled = client
+            .poll_login_status("fp-1", &code.fingerprint_hash, code.expires_at.as_deref().unwrap())
+            .await
+            .unwrap()
+            .expect("expected user");
+        assert_eq!(polled.auth_token.as_deref(), Some("tok-abc"));
+        assert_eq!(polled.fingerprint_id.as_deref(), Some("fp-1"));
+
         let (cat, entries) = client.fetch_model_catalog("tok-abc", Some("u1")).await.unwrap();
         assert_eq!(cat.fetch_id.as_deref(), Some("fetch-1"));
-        assert_eq!(entries[0].id, "fbm1.new");
+        // Future row (opensAt > issuedAt) must be filtered out.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "flash");
+        assert_eq!(client.resolve_model_handle("flash"), "fbm1.old");
 
         let info = client
-            .start_session("tok-abc", Some("u1"), "fbm1.old")
+            .start_session("tok-abc", Some("u1"), "flash", "cli:inst-1")
             .await
             .unwrap();
         assert!(info.slot_active);
-        assert_eq!(info.active_model.as_deref(), Some("fbm1.new"));
-        assert_eq!(info.instance_id.as_deref(), Some("inst-1"));
+        assert_eq!(info.active_model.as_deref(), Some("flash"));
+        assert_eq!(info.instance_id.as_deref(), Some("cli:inst-1"));
+        assert!(*saw_wallet_header.lock().unwrap());
+        assert!(*saw_new_handle.lock().unwrap());
+        assert_eq!(client.resolve_model_handle("flash"), "fbm1.new");
+
+        // GET /api/v1/freebuff/models must never send x-freebuff-catalog-fetch (even on stale retry).
+        assert_eq!(*catalog_fetch_counts.lock().unwrap(), vec![0, 0]);
+        // POST /api/v1/freebuff/session/admission must send x-freebuff-catalog-fetch exactly once.
+        assert_eq!(*admission_fetch_counts.lock().unwrap(), vec![1, 1]);
+
+        let comp_headers = client.completion_request_headers(
+            "tok-abc",
+            Some("u1"),
+            "/api/v1/chat/completions",
+            b"{}",
+        );
+        let fetch_vals: Vec<&str> = comp_headers
+            .iter()
+            .filter(|(k, _)| k == "x-freebuff-catalog-fetch")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(fetch_vals, vec!["fetch-2"]);
+        for key in [
+            "x-freebuff-device-key",
+            "x-freebuff-device-ts",
+            "x-freebuff-device-sig",
+        ] {
+            assert_eq!(
+                comp_headers.iter().filter(|(k, _)| k == key).count(),
+                1,
+                "expected exactly one {key} header"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

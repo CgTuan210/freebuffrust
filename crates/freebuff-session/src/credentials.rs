@@ -46,15 +46,33 @@ pub fn credentials_path(config_root: &Path) -> std::path::PathBuf {
 
 pub fn load_credentials(config_root: &Path) -> Option<StoredUser> {
     let path = credentials_path(config_root);
-    let raw = fs::read_to_string(&path).ok()?;
-    let map: HashMap<String, Value> = serde_json::from_str(&raw).ok()?;
-    let profile = map.get("default")?;
-    let user: StoredUser = serde_json::from_value(profile.clone()).ok()?;
-    // Allow authToken from env if keychain pointer is stored.
-    if user.auth_token.as_deref().unwrap_or("").is_empty() {
-        return None;
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, Value>>(&raw) {
+            if let Some(profile) = map.get("default") {
+                if let Ok(user) = serde_json::from_value::<StoredUser>(profile.clone()) {
+                    if !user.auth_token.as_deref().unwrap_or("").is_empty() {
+                        return Some(user);
+                    }
+                }
+            }
+        }
     }
-    Some(user)
+    if let Ok(env_key) = std::env::var("CODEBUFF_API_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return Some(StoredUser {
+                id: None,
+                name: Some("API Key".to_string()),
+                email: "api-key@freebuff.com".to_string(),
+                auth_token: Some(trimmed.to_string()),
+                token_store: Some("env".to_string()),
+                fingerprint_id: None,
+                fingerprint_hash: None,
+                credits: None,
+            });
+        }
+    }
+    None
 }
 
 pub fn save_credentials(config_root: &Path, user: &StoredUser) -> Result<(), String> {

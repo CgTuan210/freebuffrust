@@ -5,16 +5,18 @@ use egui::{CornerRadius, Frame, Key, Margin, RichText, Stroke};
 use freebuff_protocol::{ClientCommand, PendingAttachment, ServerEvent, StreamStatus, UiPanel};
 
 use crate::file_index::FileIndex;
+use crate::fonts::install_platform_fonts;
 use crate::markdown_worker::MarkdownWorker;
 use crate::runtime::{RepaintCoalescer, RuntimeBackend};
 use crate::state::AppState;
 use crate::theme::{apply_theme, ThemeTokens};
+use crate::ui_kit::animate_spring;
 use crate::views::chat::{render_chat_header, render_chat_messages};
 use crate::views::composer::render_composer;
 use crate::views::login::render_login;
 use crate::views::panels::render_inspector_panel;
 use crate::views::project_picker::render_project_picker;
-use crate::views::sidebar::render_sidebar;
+use crate::views::sidebar::{render_sidebar, render_sidebar_rail};
 use crate::views::UiAction;
 
 pub struct FreebuffApp {
@@ -24,6 +26,7 @@ pub struct FreebuffApp {
     file_index: FileIndex,
     tokens: ThemeTokens,
     theme_dirty: bool,
+    fonts_installed: bool,
     indexed_root: Option<PathBuf>,
     repaint_coalescer: Option<Arc<RepaintCoalescer>>,
 }
@@ -59,6 +62,7 @@ impl FreebuffApp {
             file_index,
             tokens,
             theme_dirty: true,
+            fonts_installed: false,
             indexed_root: None,
             repaint_coalescer,
         }
@@ -66,6 +70,11 @@ impl FreebuffApp {
 
     /// Headless-friendly frame entry point used by both `eframe::App::update` and unit UI tests.
     pub fn render_ui(&mut self, ctx: &egui::Context) {
+        if !self.fonts_installed {
+            install_platform_fonts(ctx);
+            self.fonts_installed = true;
+        }
+
         self.drain_background_channels();
 
         if self.theme_dirty {
@@ -88,33 +97,47 @@ impl FreebuffApp {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(tokens.page).inner_margin(Margin::same(16)))
                 .show(ctx, |ui| {
-                    render_login(ui, &self.state, &tokens, &mut actions);
+                    render_login(ui, &mut self.state, &tokens, &mut actions);
                 });
         } else {
-            if self.state.sidebar_open {
-                egui::SidePanel::left("freebuff_sidebar")
-                    .default_width(240.0)
-                    .width_range(190.0..=340.0)
-                    .frame(
-                        Frame::new()
-                            .fill(tokens.surface)
-                            .stroke(Stroke::new(1.0_f32, tokens.line))
-                            .inner_margin(Margin::symmetric(10, 8)),
-                    )
-                    .show(ctx, |ui| {
+            let target_w = if self.state.sidebar_open { 252.0 } else { 58.0 };
+            let anim_w = animate_spring(
+                ctx,
+                egui::Id::new("freebuff_sidebar_width"),
+                target_w,
+                self.state.low_cpu.enabled,
+            );
+            let show_expanded = anim_w > 110.0;
+            egui::SidePanel::left("freebuff_sidebar")
+                .exact_width(anim_w)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(tokens.surface)
+                        .stroke(Stroke::new(1.0_f32, tokens.line))
+                        .inner_margin(if show_expanded {
+                            Margin::symmetric(10, 8)
+                        } else {
+                            Margin::symmetric(6, 8)
+                        }),
+                )
+                .show(ctx, |ui| {
+                    if show_expanded {
                         render_sidebar(ui, &mut self.state, &tokens, &mut actions);
-                    });
-            }
+                    } else {
+                        render_sidebar_rail(ui, &mut self.state, &tokens, &mut actions);
+                    }
+                });
 
             if let Some(panel) = self.state.active_panel {
                 egui::SidePanel::right("freebuff_inspector")
-                    .default_width(340.0)
-                    .width_range(260.0..=540.0)
+                    .default_width(356.0)
+                    .width_range(280.0..=540.0)
                     .frame(
                         Frame::new()
                             .fill(tokens.surface)
                             .stroke(Stroke::new(1.0_f32, tokens.line))
-                            .inner_margin(Margin::symmetric(12, 8)),
+                            .inner_margin(Margin::symmetric(14, 10)),
                     )
                     .show(ctx, |ui| {
                         render_inspector_panel(ui, panel, &mut self.state, &tokens, &mut actions);
@@ -126,7 +149,7 @@ impl FreebuffApp {
                     Frame::new()
                         .fill(tokens.surface)
                         .stroke(Stroke::new(1.0_f32, tokens.line))
-                        .inner_margin(Margin::symmetric(14, 8)),
+                        .inner_margin(Margin::symmetric(16, 9)),
                 )
                 .show(ctx, |ui| {
                     render_chat_header(ui, &self.state, &tokens, &mut actions);
@@ -136,14 +159,14 @@ impl FreebuffApp {
                 .frame(
                     Frame::new()
                         .fill(tokens.page)
-                        .inner_margin(Margin::symmetric(14, 10)),
+                        .inner_margin(Margin::symmetric(16, 12)),
                 )
                 .show(ctx, |ui| {
                     render_composer(ui, &mut self.state, &tokens, &mut actions);
                 });
 
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(tokens.page).inner_margin(Margin::symmetric(14, 10)))
+                .frame(Frame::new().fill(tokens.page).inner_margin(Margin::symmetric(16, 8)))
                 .show(ctx, |ui| {
                     render_chat_messages(ui, &mut self.state, &self.md_worker, &tokens, &mut actions);
                 });
@@ -152,12 +175,12 @@ impl FreebuffApp {
         // Toast notification pill
         if let Some(msg) = self.state.active_toast().map(|s| s.to_string()) {
             egui::Area::new(egui::Id::new("freebuff_toast"))
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
                 .show(ctx, |ui| {
                     Frame::new()
                         .fill(tokens.surface_3)
                         .stroke(Stroke::new(1.0_f32, tokens.accent))
-                        .corner_radius(CornerRadius::same(12))
+                        .corner_radius(CornerRadius::same(14))
                         .inner_margin(Margin::symmetric(14, 8))
                         .show(ui, |ui| {
                             ui.label(RichText::new(msg).size(12.5).color(tokens.ink));
@@ -231,6 +254,7 @@ impl FreebuffApp {
                 self.state.active_panel = None;
             } else if self.state.show_login_screen {
                 self.state.show_login_screen = false;
+                self.state.login_dismissed = true;
             }
         }
         if ctrl_n {
@@ -284,8 +308,16 @@ impl FreebuffApp {
             UiAction::CancelLogin => self.send_cmd(ClientCommand::CancelLogin),
             UiAction::Logout => self.send_cmd(ClientCommand::Logout),
             UiAction::OpenLoginScreen => self.state.show_login_screen = true,
+            UiAction::CloseLoginScreen => {
+                self.state.show_login_screen = false;
+                self.state.login_dismissed = true;
+            }
+            UiAction::LoginWithToken(token) => {
+                self.send_cmd(ClientCommand::LoginWithToken { token });
+            }
             UiAction::OpenByokSetup => {
                 self.state.show_login_screen = false;
+                self.state.login_dismissed = true;
                 self.state.active_panel = Some(UiPanel::Byok);
                 self.send_cmd(ClientCommand::GetByokStatus);
             }
@@ -438,10 +470,28 @@ mod tests {
         app.state.show_project_picker = true;
         run_frame(&mut app, &ctx);
 
-        // Login view
+        // Login view (all 3 segmented tabs + waiting URL card)
         app.state.show_project_picker = false;
         app.state.show_login_screen = true;
+        app.state.login_tab = 0;
+        app.state.login_url = None;
+        run_frame(&mut app, &ctx);
         app.state.login_url = Some("https://freebuff.com/login?code=123".into());
+        run_frame(&mut app, &ctx);
+        app.state.login_tab = 1;
+        run_frame(&mut app, &ctx);
+        app.state.login_tab = 2;
+        run_frame(&mut app, &ctx);
+        app.dispatch_action(UiAction::CloseLoginScreen, &ctx);
+        assert!(!app.state.show_login_screen);
+        assert!(app.state.login_dismissed);
+
+        // Collapsed sidebar rail (animated past threshold)
+        app.state.sidebar_open = false;
+        for _ in 0..8 {
+            run_frame(&mut app, &ctx);
+        }
+        app.state.sidebar_open = true;
         run_frame(&mut app, &ctx);
 
         // Rich chat view with all block types
